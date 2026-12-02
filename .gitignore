@@ -1,0 +1,10 @@
+Frameworks/
+.cores-download/
+build/
+AstraDuo.xcodeproj/
+Payload/
+*.ipa
+build.log
+.DS_Store
+xcuserdata/
+AstraDuo/Resources/cores-versions.txt
