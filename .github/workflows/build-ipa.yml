@@ -1,0 +1,104 @@
+name: Construire Astra Duo iPhone
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Récupérer le code
+        uses: actions/checkout@v4
+
+      - name: Déballer le projet s'il a été envoyé en .zip
+        if: hashFiles('Astra-Duo-iPhone*.zip') != ''
+        run: |
+          Z=$(ls Astra-Duo-iPhone*.zip | head -n 1)
+          rm -rf /tmp/projet && mkdir -p /tmp/projet
+          unzip -q -o "$Z" -d /tmp/projet
+          SRC=$(dirname "$(find /tmp/projet -maxdepth 3 -name project.yml | head -n 1)")
+          rsync -a --exclude .github "$SRC"/ ./
+          git rm -q "$Z"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Déballer le projet Astra Duo iPhone (sources visibles dans le dépôt)"
+          git push -q origin HEAD:${GITHUB_REF_NAME} || echo "Envoi des sources ignoré : la compilation continue."
+
+      - name: Choisir Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Installer XcodeGen
+        run: brew install xcodegen
+
+      - name: Essais de géométrie des écrans
+        run: |
+          clang -std=gnu11 -O1 tests/layout_test.c AstraDuo/Core/astra_layout.c -o layout_test
+          ./layout_test | tail -n 14
+
+      - name: Récupérer les moteurs iOS et MoltenVK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/fetch-cores.sh
+
+      - name: Générer le projet Xcode
+        run: xcodegen generate
+
+      - name: Compiler Astra Duo (sans signature, Sideloadly signera)
+        run: |
+          set -o pipefail
+          xcodebuild -project AstraDuo.xcodeproj -scheme AstraDuo -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            clean build 2>&1 | tee build.log | grep -E "error:|warning: .*(Swift|swift)|BUILD (SUCCEEDED|FAILED)" || true
+          grep -q "BUILD SUCCEEDED" build.log
+
+      - name: Créer Astra-Duo.ipa
+        run: |
+          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          test -n "$APP"
+          for core in melonds azahar dolphin mgba; do
+            test -f "$APP/Frameworks/$core.framework/$core" || { echo "Moteur $core absent de l'app"; exit 1; }
+          done
+          test -d "$APP/Frameworks/MoltenVK.framework"
+          test -f "$APP/Web/index.html"
+          test -f "$APP/default.metallib"
+          rm -rf Payload Astra-Duo.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry Astra-Duo.ipa Payload
+          ls -la Astra-Duo.ipa
+          cat AstraDuo/Resources/cores-versions.txt
+
+      - name: Télécharger Astra-Duo.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: Astra-Duo-iPhone-ipa
+          path: Astra-Duo.ipa
+          if-no-files-found: error
+
+      - name: Publier Astra-Duo.ipa (page Releases, lien direct)
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete derniere-version --yes --cleanup-tag || true
+          gh release create derniere-version Astra-Duo.ipa \
+            --title "Astra Duo iPhone — dernière version" \
+            --notes "Compilé automatiquement le $(date -u '+%d/%m/%Y à %H:%M') UTC (commit ${GITHUB_SHA::7}). Installe Astra-Duo.ipa avec Sideloadly. Moteurs : voir Réglages › Moteurs, licences et sources." \
+            --latest
+
+      - name: Journal de compilation (en cas d'erreur)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: journal-compilation
+          path: build.log
+          if-no-files-found: ignore
